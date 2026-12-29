@@ -69,10 +69,46 @@ if (!(Test-Path -LiteralPath $ts) -or ((& $ts ip -4) -notcontains $RelayIP)) {
 if (!(Test-NetConnection -ComputerName $TargetIP -Port $TargetPort -InformationLevel Quiet -WarningAction SilentlyContinue)) {
     throw 'Relay cannot reach the target. Check campus network and instance first.'
 }
+function Set-CampusKeyDescriptor([Security.AccessControl.FileSecurity]$acl) {
+    $sid=[Security.Principal.SecurityIdentifier]
+    $admins='S-1-5-32-544'
+    $system='S-1-5-18'
+    $operator=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    if ($acl.GetOwner($sid).Value -notin @($admins,$system,$operator)) {throw 'Unexpected key owner. Review locally.'}
+    $acl.SetOwner([Security.Principal.SecurityIdentifier]::new($admins))
+    $acl.SetAccessRuleProtection($true,$false)
+    foreach ($ace in $acl.GetAccessRules($true,$false,$sid)) {
+        if ($ace.AccessControlType -eq 'Deny') {throw 'Unexpected explicit deny on host key.'}
+        $acl.RemoveAccessRuleSpecific($ace)
+    }
+    foreach ($id in $system,$admins) {
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new($id),'FullControl','Allow'))
+    }
+}
+function Protect-CampusHostKey([string]$Path) {
+    $file=Get-Item -LiteralPath $Path -Force
+    if ($file.PSIsContainer -or $file.Name -notmatch '^ssh_host_(ed25519|ecdsa|rsa)_key$' -or
+        ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $file.LinkType) {throw 'Unexpected host key file.'}
+    $sid=[Security.Principal.SecurityIdentifier]
+    $admins='S-1-5-32-544'
+    $system='S-1-5-18'
+    $acl=Get-Acl -LiteralPath $Path
+    Set-CampusKeyDescriptor $acl
+    Set-Acl -LiteralPath $Path -AclObject $acl
+    $fresh=Get-Acl -LiteralPath $Path
+    $rules=@($fresh.GetAccessRules($true,$true,$sid))
+    $allowed=@($rules | Where-Object {$_.AccessControlType -eq 'Allow' -and $_.FileSystemRights -eq 'FullControl'} | ForEach-Object {$_.IdentityReference.Value})
+    if (!$fresh.AreAccessRulesProtected -or $fresh.GetOwner($sid).Value -ne $admins -or
+        $rules.Count -ne 2 -or $allowed -notcontains $system -or $allowed -notcontains $admins) {throw 'Key permission verification failed.'}
+    Write-Host "Verified $($file.Name) permissions."
+}
 function Assert-CampusClean {
     if ((Test-Path -LiteralPath $dir) -and ((Get-Item -Force -LiteralPath $dir).Attributes -band [IO.FileAttributes]::ReparsePoint)) {throw 'Unexpected SSH directory link.'}
     foreach ($item in @($cfg,$pub,$hostkey,($hostkey+'.pub'))) {
         if (Test-Path -LiteralPath $item) {throw "Existing file: $item. Preserve it and review manually."}
+    }
+    if ((Test-Path -LiteralPath $dir) -and (Get-ChildItem -LiteralPath $dir -Force -Filter 'ssh_host_*')) {
+        throw 'Existing SSH host keys. Preserve them and review manually.'
     }
     if (Get-LocalUser | Where-Object Name -eq $RelayUser) {throw 'Relay account already exists. No changes to existing accounts.'}
     if (Get-NetTCPConnection -State Listen | Where-Object LocalPort -eq 22) {throw 'TCP 22 is already in use.'}
@@ -128,11 +164,26 @@ try {
     Write-CampusFile $cfg $config
     & "$ssh\ssh-keygen.exe" -A
     if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath ($hostkey+'.pub'))) {throw 'Host key generation failed.'}
+    # A key created by an elevated user may pass sshd -t yet fail when read as LocalSystem.
+    foreach ($name in 'ssh_host_ed25519_key','ssh_host_ecdsa_key','ssh_host_rsa_key') {
+        $keypath=Join-Path $dir $name
+        if (Test-Path -LiteralPath $keypath) {Protect-CampusHostKey $keypath}
+    }
     & "$ssh\sshd.exe" -t -f $cfg
     if ($LASTEXITCODE -ne 0) {throw 'sshd configuration check failed.'}
     Set-Service sshd -StartupType Manual
     Start-Service sshd
-    if (!(Get-NetTCPConnection -LocalPort 22 -State Listen -ErrorAction Stop)) {throw 'No SSH listener.'}
+    $listener=$null
+    for ($attempt=0; $attempt -lt 15; $attempt++) {
+        $service=Get-CimInstance Win32_Service -Filter "Name='sshd'"
+        if ($service.State -eq 'Stopped') {throw "sshd stopped. Exit code $($service.ExitCode)"}
+        if ($service.State -eq 'Running') {
+            $listener=Get-NetTCPConnection -LocalPort 22 -State Listen -OwningProcess $service.ProcessId -ErrorAction SilentlyContinue
+            if ($listener) {break}
+        }
+        Start-Sleep -Seconds 1
+    }
+    if (!$listener) {throw 'No SSH listener owned by sshd.'}
     Enable-NetFirewallRule -Name $rule
     Set-Service sshd -StartupType Automatic
     Write-Host 'Ready. Compare this host fingerprint on your client before trusting it:'

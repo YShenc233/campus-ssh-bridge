@@ -32,4 +32,23 @@ $config=& $client @c
 if ($config -notmatch 'ProxyJump campus-bridge' -or $config -notmatch 'Host gpu-away' -or $config -notmatch 'Port 2222') {throw 'Bad host config'}
 $c.TargetUser='user'+[char]10+'ProxyCommand bad'
 Assert-Blocked { & $client @c }
-Write-Host 'PASS: offline validation and config generation'
+# Exercise the descriptor logic in memory. Never create a host key or touch machine ACLs.
+$tree=[scriptblock]::Create((Get-Content -LiteralPath $install -Raw)).Ast
+$helper=$tree.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Set-CampusKeyDescriptor'},$true)
+if (!$helper) {throw 'Missing host key permissions helper.'}
+. ([scriptblock]::Create($helper.Extent.Text))
+$sample=[Security.AccessControl.FileSecurity]::new()
+$creator=[Security.Principal.WindowsIdentity]::GetCurrent().User
+$sample.SetOwner($creator)
+$sample.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($creator,'Modify','Allow'))
+foreach ($pass in 1,2) {
+    Set-CampusKeyDescriptor $sample
+    $type=[Security.Principal.SecurityIdentifier]
+    $rules=@($sample.GetAccessRules($true,$true,$type))
+    $trusted=@($rules | Where-Object {$_.AccessControlType -eq 'Allow' -and $_.FileSystemRights -eq 'FullControl'} | ForEach-Object {$_.IdentityReference.Value})
+    if ($sample.GetOwner($type).Value -ne 'S-1-5-32-544' -or !$sample.AreAccessRulesProtected -or $rules.Count -ne 2 -or
+        $trusted -notcontains 'S-1-5-18' -or $trusted -notcontains 'S-1-5-32-544') {throw 'Unexpected host key permissions.'}
+}
+$sample.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-1-0'))
+Assert-Blocked {Set-CampusKeyDescriptor $sample}
+Write-Host 'PASS: offline validation, config generation and host key ACLs'

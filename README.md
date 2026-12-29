@@ -171,6 +171,7 @@ ssh gpu-away "hostname; nvidia-smi -L"
 | 显示 DERP | Tailscale 在中继传输。延迟可能更高，仍可继续测试 SSH |
 | 平台重新分配了端口 | 更新 B 的精确 PermitOpen 和 A 的端口。由管理员在 B 先检查 `sshd -t` 成功后再重启新服务，不重复安装 |
 | 安装失败或需重启 | 在 B 核查 Windows 可选功能、服务、规则和账户状态。不要用删除配置、放开防火墙或关闭签名校验来排错 |
+| 服务启动后退出，出现 1067 或 7034 | 先看 OpenSSH 事件。即使管理员运行 `sshd -t` 成功，系统服务也可能拒绝主机私钥。[微软的权限说明](https://github.com/PowerShell/Win32-OpenSSH/wiki/Security-protection-of-various-files-in-win32-openssh)要求主机私钥归 SYSTEM 或 Administrators 组所有，只有这两个主体可以访问。新安装会检查并收紧新建主机私钥的权限。已有密钥需单独核对，勿重新生成。 |
 
 <a id="stop"></a>
 ## 停用和恢复
