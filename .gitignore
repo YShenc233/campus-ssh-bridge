@@ -1,0 +1,13 @@
+*
+!/.gitignore
+!/.gitattributes
+!/README.md
+!/LICENSE
+!/Install-Relay.ps1
+!/New-ClientConfig.ps1
+!/docs/
+!/docs/how-it-works.png
+!/docs/checklist.png
+!/docs/illustrations.md
+!/tests/
+!/tests/Offline.ps1
