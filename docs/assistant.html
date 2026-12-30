@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+<title>Campus SSH Bridge · 本地配置助手</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f2f5f4;color:#172f36;font:16px/1.65 system-ui,"Microsoft YaHei",sans-serif}
+main{max-width:980px;margin:auto;padding:30px 4% 60px}header{padding:12px 0}h1,h2,p{margin:.4em 0}h1{font-size:clamp(25px,4vw,38px)}h2{font-size:19px}small{color:#176554;font-weight:700;letter-spacing:1px}
+section{background:white;padding:20px;border-radius:16px;border:1px solid #dde5e3;margin:14px 0}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px}label{display:block;font-weight:600}
+input,textarea,select{display:block;width:100%;font:16px/1.5 monospace;margin-top:6px;padding:9px;border-radius:7px;border:1px solid #96aca6;background:#fbfdfd;color:#16342c}
+textarea{resize:vertical}select{font-family:inherit}button{padding:9px 16px;border-radius:8px;border:0;background:#126954;color:white;font:inherit;font-weight:bold;cursor:pointer}button:hover{background:#084d3f}
+pre{font:15px/1.6 Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere;padding:14px;background:#122c36;color:#ddf9ea;border-radius:10px}
+.warn{background:#fff4d9;color:#784514;padding:10px 15px;border-radius:8px;margin-top:12px}#err{color:#912a23}#notice{padding-left:10px}
+</style>
+<main>
+<header><small>CAMPUS SSH BRIDGE　/　离线工具</small><h1>生成两台电脑各自的命令</h1>
+<p>请先下载完整仓库，两端都在仓库根目录打开 PowerShell。页面只生成文本，不执行命令。不要填写密码、密钥或令牌。</p></header>
+<section>
+<h2>01　按自己的设备填写</h2>
+<div class="grid">
+<label>A　随身电脑的 Tailscale IP<input autocomplete="off" id="a" placeholder="100.90.0.1"></label>
+<label>B　学校电脑的 Tailscale IP<input autocomplete="off" id="b" placeholder="100.90.0.2"></label>
+<label>B　专用账号<input autocomplete="off" id="user" value="campus-relay"></label>
+<label>C　首台服务器的 SSH 端口<input autocomplete="off" id="port" inputmode="numeric" placeholder="2222"></label>
+<label>C　首台服务器的登录名<input autocomplete="off" id="login" placeholder="demo"></label>
+<label>目标端口范围<select id="mode"><option value="fixed">仅上面填写的端口</option><option value="all">名单内的所有 TCP 端口</option></select></label>
+</div>
+<label>C　授权的内网 IP，每行一个，首行用于首次安装和验证<textarea id="ips" rows="3" placeholder="192.168.50.8&#10;192.168.50.9" autocomplete="off" spellcheck="false"></textarea></label>
+<p class="warn" id="warning" hidden>所有端口模式会同时允许转发到这些 IP 上的非 SSH 服务。只有明确获准时才选择。</p>
+</section>
+<section>
+<h2>02　选择当前步骤</h2>
+<select id="step" aria-label="操作步骤">
+<option value="install">B · 首次安装，先用第一台的固定端口</option>
+<option value="update">B · 已装好，替换目标列表或恢复之前的范围</option>
+<option value="client">A · 生成配置，保留平台原命令</option>
+<option value="check">A · 用热点验收第一台主机</option>
+<option value="repair">B · 排查安装后停用的服务和密钥权限</option>
+</select>
+<p id="help"></p><p id="err" role="alert"></p>
+<pre id="code" tabindex="0" hidden></pre>
+<button id="copy" disabled>复制命令</button><span id="notice" role="status"></span>
+</section>
+<p>新装请先完成第一台的验证。更改范围前，记录 B 的 Current 行。原来只有一个端口时，选固定端口、只填原 IP 即可恢复。每次改动都要核对目标，确认后才在 B 应用。</p>
+</main>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+function build({a,b,user,port,login,ips,mode,step}){
+  function valid(ip,overlay){
+    const n=ip.split('.').map(Number);
+    if(n.length!==4||n.join('.')!==ip||!n.every(v=>Number.isInteger(v)&&v>=0&&v<=255))return false;
+    return overlay ? n[0]===100&&n[1]>=64&&n[1]<=127&&ip!=='100.100.100.100' :
+      n[0]===10||n[0]===172&&n[1]>=16&&n[1]<=31||n[0]===192&&n[1]===168;
+  }
+  if(!valid(a,true)||!valid(b,true)||a===b) throw Error('请填写两个不同的 Tailscale IPv4 地址。');
+  if(!/^[a-z][a-z0-9-]{0,18}$/.test(user))throw Error('B 的专用账号须以小写字母开头，只能含小写字母、数字和短横线。');
+  const pair=' -ClientIP '+a+' -RelayIP '+b+' -RelayUser '+user;
+  const key="$pub = Read-Host 'Paste the public key from A'\n";
+  function preview(file,params){return '.\\'+file+'.ps1'+params+'\n# .\\'+file+'.ps1'+params+' -Apply'}
+  if(step==='repair')return key+preview('Repair-Relay',pair+' -PublicKey $pub');
+  const targets=ips.split(/\r?\n/).map(ip=>ip.trim()).filter(Boolean);
+  if(!targets.length||targets.length>64||targets.some(ip=>!valid(ip,false))||new Set(targets).size!==targets.length)throw Error('请填写 1 至 64 个不重复的内网 IPv4 地址，每行一个。');
+  const list=" -TargetIP @('"+targets.join("','")+"')";
+  if(step==='client')return '.\\New-ClientConfig.ps1 -RelayIP '+b+' -RelayUser '+user+list+' -UseOriginalCommand';
+  if(step==='update'&&mode==='all')return preview('Set-RelayTargets',pair+list+' -AllPorts');
+  if(!/^[1-9][0-9]{0,4}$/.test(port)||Number(port)>65535)throw Error('请输入 1 到 65535 的真实端口。');
+  if(step==='install')return key+preview('Install-Relay',pair+' -TargetIP '+targets[0]+' -TargetPort '+port+' -PublicKey $pub');
+  if(step==='update')return preview('Set-RelayTargets',pair+list+' -TargetPort '+port);
+  if(step!=='check'||!/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$/.test(login))throw Error('请确认 C 的 SSH 登录名。');
+  const dest=' -p '+port+' '+login+'@'+targets[0];
+  return 'tailscale ping --c 2 '+b+'\nssh -G'+dest+" | Select-String '^(hostname|user|port|proxyjump) '"+'\nssh -v'+dest+' hostname';
+}
+const tips={
+ install:'在 B 的管理员 Windows PowerShell 运行。提示时只粘贴 A 的 .pub 公钥。多台或动态端口需在装好后做下一步。',
+ update:'替换整个列表。应用后 B 的 SSH 服务会重启，请先保存工作。此操作不会修改防火墙。',
+ client:'运行后把输出合并到 A 的 SSH config，已有 campus-bridge 时不要重复添加。保留自己的其他 Host 段。',
+ check:'先核对打印出的 proxyjump 和两次主机指纹。若平台不支持 hostname，改为交互登录验证。',
+ repair:'只用于本项目安装失败后，已核实主机私钥权限异常的场景。不会重新生成密钥。'
+};
+function render(){
+  const data=Object.fromEntries(['a','b','user','port','login','ips','mode','step'].map(k=>[k,$(k).value.trim()]));
+  $('warning').hidden=data.mode!=='all';
+  $('help').textContent=tips[data.step]+(['install','update','repair'].includes(data.step)?' 最后一行以 # 开头，默认不会执行。检查无误后，在同一窗口去掉开头的 # 并单独运行最后一行。':'');
+  $('notice').textContent=$('code').textContent=$('err').textContent='';
+  try{$('code').textContent=build(data)}catch(e){$('err').textContent=e.message}
+  $('copy').disabled=$('code').hidden=!$('code').textContent;
+}
+document.addEventListener('input',render);
+$('copy').onclick=async()=>{
+  if(!$('code').textContent)return;
+  try{await navigator.clipboard.writeText($('code').textContent);$('notice').textContent='已复制'}
+  catch{const r=document.createRange();r.selectNodeContents($('code'));getSelection().removeAllRanges();getSelection().addRange(r);$('notice').textContent='已选中，请按 Ctrl+C'}
+};
+render();
+</script>
+</html>

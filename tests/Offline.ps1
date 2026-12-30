@@ -33,10 +33,8 @@ if ($config -notmatch 'ProxyJump campus-bridge' -or $config -notmatch 'Host gpu-
 $c.TargetUser='user'+[char]10+'ProxyCommand bad'
 Assert-Blocked { & $client @c }
 # Exercise the descriptor logic in memory. Never create a host key or touch machine ACLs.
-$tree=[scriptblock]::Create((Get-Content -LiteralPath $install -Raw)).Ast
-$helper=$tree.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Set-CampusKeyDescriptor'},$true)
-if (!$helper) {throw 'Missing host key permissions helper.'}
-. ([scriptblock]::Create($helper.Extent.Text))
+. "$root\Relay.Windows.ps1"
+. "$root\Bridge.ps1"
 $sample=[Security.AccessControl.FileSecurity]::new()
 $creator=[Security.Principal.WindowsIdentity]::GetCurrent().User
 $sample.SetOwner($creator)
@@ -51,4 +49,32 @@ foreach ($pass in 1,2) {
 }
 $sample.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-1-0'))
 Assert-Blocked {Set-CampusKeyDescriptor $sample}
-Write-Host 'PASS: offline validation, config generation and host key ACLs'
+$set=Join-Path $root 'Set-RelayTargets.ps1'
+$multi=@{ClientIP=$p.ClientIP; RelayIP=$p.RelayIP; TargetIP=@('192.168.50.8','10.12.34.7','172.16.100.9')}
+$multiPlan=@(& $set @multi -AllPorts -PlanOnly)
+if ($multiPlan[-1] -cne 'PermitOpen 192.168.50.8:* 10.12.34.7:* 172.16.100.9:*') {throw 'Wrong address scope.'}
+Assert-CampusConfig $plan 'campus-relay'
+Assert-CampusConfig $multiPlan 'campus-relay'
+$fixed=@(& $set @multi -TargetPort 65535 -PlanOnly)
+if ($fixed[-1] -cne 'PermitOpen 192.168.50.8:65535 10.12.34.7:65535 172.16.100.9:65535') {throw 'Bad fixed port.'}
+$single=$multi.Clone()
+$single.TargetIP=$p.TargetIP
+if (((& $set @single -TargetPort 2222 -PlanOnly) -join '|') -cne ($plan -join '|')) {throw 'Rollback mismatch.'}
+Assert-Blocked { & $set @multi -AllPorts -TargetPort 22 -PlanOnly }
+Assert-Blocked { & $set @multi -AllPorts -Apply -PlanOnly }
+Assert-Blocked { & $set @multi -TargetPort 0 -PlanOnly }
+Assert-Blocked { & $set @multi -TargetPort 65536 -PlanOnly }
+Assert-Blocked { Assert-CampusConfig ($plan+@('Match all')) 'campus-relay' }
+Assert-Blocked { Assert-CampusConfig ($plan -replace 'MaxSessions 0','MaxSessions 1') 'campus-relay' }
+Assert-Blocked { Assert-CampusConfig ($plan -replace 'PermitOpen .*','PermitOpen any') 'campus-relay' }
+Assert-Blocked { Assert-CampusConfig $plan 'different-user' }
+foreach ($x in @('0.0.0.0','*','127.0.0.1','172.32.0.1','10.12.34.7','192.168.50.8:*','10.0.0.0/8',('10.0.0.1'+[char]10+'ProxyJump other'))) {
+    $bad=$multi.Clone()
+    $bad.TargetIP=$multi.TargetIP+@($x)
+    Assert-Blocked { & $set @bad -AllPorts -PlanOnly }
+    Assert-Blocked { & $client -RelayIP $p.RelayIP -TargetIP $bad.TargetIP -UseOriginalCommand }
+}
+$raw=& $client -RelayIP $p.RelayIP -TargetIP $multi.TargetIP -UseOriginalCommand
+if ($raw -notmatch '(?m)^Host 192\.168\.50\.8 10\.12\.34\.7 172\.16\.100\.9\r?$' -or
+    $raw -match 'Host gpu-away' -or $raw -notmatch 'ProxyJump campus-bridge') {throw 'Wrong client routing.'}
+Write-Host 'PASS: inputs, host keys, client routes, dynamic targets, drift protection and v1 rollback'

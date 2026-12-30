@@ -1,23 +1,31 @@
 #Requires -Version 5.1
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName='Alias')]
 param(
     [Parameter(Mandatory)][string]$RelayIP,
-    [Parameter(Mandatory)][string]$TargetIP,
-    [Parameter(Mandatory)][ValidateRange(1,65535)][int]$TargetPort,
-    [Parameter(Mandatory)][string]$TargetUser,
-    [string]$RelayUser = 'campus-relay'
+    [Parameter(Mandatory)][string[]]$TargetIP,
+    [Parameter(Mandatory,ParameterSetName='Alias')][ValidateRange(1,65535)][int]$TargetPort,
+    [Parameter(Mandatory,ParameterSetName='Alias')][string]$TargetUser,
+    [string]$RelayUser = 'campus-relay',
+    [Parameter(Mandatory,ParameterSetName='Original')][switch]$UseOriginalCommand
 )
 $ErrorActionPreference = 'Stop'
-if ($TargetUser -cnotmatch '^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}\z' -or
-    $RelayUser -cnotmatch '^[a-z][a-z0-9-]{0,18}\z') {throw 'Invalid account name.'}
-foreach ($value in @($RelayIP,$TargetIP)) {
-    $ip = $null
-    if (![ipaddress]::TryParse($value,[ref]$ip) -or $ip.AddressFamily -ne 'InterNetwork' -or $ip.ToString() -cne $value) {
-        throw 'Expected canonical IPv4 address.'
-    }
+. "$PSScriptRoot\Bridge.ps1"
+Assert-CampusAddress $RelayIP -Overlay
+Assert-CampusTargets $TargetIP
+Assert-CampusUser $RelayUser
+if (!$UseOriginalCommand -and ($TargetIP.Count -ne 1 -or $TargetUser -cnotmatch '\A[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}\z')) {
+    throw 'Alias mode requires one address and a valid target user.'
 }
-if ($RelayIP -notmatch '^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.' -or $RelayIP -eq '100.100.100.100') {throw 'Expected a Tailscale address.'}
-if ($TargetIP -notmatch '^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.)') {throw 'Expected a private server address.'}
+$destination=if ($UseOriginalCommand) {
+    'Host ' + ($TargetIP -join ' ')
+} else {
+    @(
+        'Host gpu-away'
+        "    HostName $($TargetIP[0])"
+        "    Port $TargetPort"
+        "    User $TargetUser"
+    ) -join [Environment]::NewLine
+}
 @"
 Host campus-bridge
     HostName $RelayIP
@@ -29,10 +37,7 @@ Host campus-bridge
     StrictHostKeyChecking ask
     ConnectTimeout 15
 
-Host gpu-away
-    HostName $TargetIP
-    Port $TargetPort
-    User $TargetUser
+$destination
     ProxyJump campus-bridge
     ForwardAgent no
     StrictHostKeyChecking ask

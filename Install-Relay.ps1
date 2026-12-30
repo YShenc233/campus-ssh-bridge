@@ -11,44 +11,13 @@ param(
     [switch]$PlanOnly
 )
 $ErrorActionPreference = 'Stop'
-function Test-CampusIPv4([string]$Address) {
-    $parsed = $null
-    if (![ipaddress]::TryParse($Address,[ref]$parsed)) {return $false}
-    return ($parsed.AddressFamily -eq 'InterNetwork' -and $parsed.ToString() -ceq $Address)
-}
-function Test-OverlayIP([string]$Address) {
-    if (!(Test-CampusIPv4 $Address)) {return $false}
-    $bytes = ([ipaddress]$Address).GetAddressBytes()
-    return ($bytes[0] -eq 100 -and $bytes[1] -ge 64 -and $bytes[1] -le 127 -and $Address -ne '100.100.100.100')
-}
+. "$PSScriptRoot\Bridge.ps1"
+. "$PSScriptRoot\Relay.Windows.ps1"
 if ($PlanOnly -and $Apply) {throw 'Choose one mode.'}
-if (!(Test-OverlayIP $ClientIP) -or !(Test-OverlayIP $RelayIP) -or $ClientIP -eq $RelayIP) {
-    throw 'Use two distinct Tailscale IPv4 addresses.'
-}
-if (!(Test-CampusIPv4 $TargetIP) -or $TargetIP -notmatch '^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.)') {
-    throw 'Use the private IPv4 address of an authorized campus server.'
-}
-if ($RelayUser -cnotmatch '^[a-z][a-z0-9-]{0,18}\z') {throw 'Use a lowercase local account name.'}
-if ($PublicKey -cnotmatch '\Assh-ed25519 (AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43})(?: [^\r\n]*)?\z') {
-    throw 'Expected one OpenSSH ssh-ed25519 public key from a .pub file.'
-}
-$key = 'ssh-ed25519 ' + $Matches[1]
-$destination = '{0}:{1}' -f $TargetIP,$TargetPort
-$config = @(
-    '# campus-ssh-bridge v1'
-    'AddressFamily inet'
-    'Port 22'
-    'HostKey __PROGRAMDATA__/ssh/ssh_host_ed25519_key'
-    "AllowUsers $RelayUser"
-    'AuthenticationMethods publickey'
-    'PubkeyAuthentication yes'
-    'PasswordAuthentication no'
-    'AuthorizedKeysFile __PROGRAMDATA__/ssh/campus_bridge.pub'
-    'MaxSessions 0'
-    'AllowAgentForwarding no'
-    'AllowTcpForwarding local'
-    "PermitOpen $destination"
-)
+Assert-CampusPair $ClientIP $RelayIP
+$key = Get-CampusPublicKey $PublicKey
+$config = @(New-CampusConfig $RelayUser $TargetIP $TargetPort)
+$destination = $config[-1].Substring(11)
 if ($PlanOnly) {return $config}
 if ($env:OS -ne 'Windows_NT' -or ![Environment]::Is64BitProcess) {throw 'Open 64-bit Windows PowerShell on the relay.'}
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -68,39 +37,6 @@ if (!(Test-Path -LiteralPath $ts) -or ((& $ts ip -4) -notcontains $RelayIP)) {
 }
 if (!(Test-NetConnection -ComputerName $TargetIP -Port $TargetPort -InformationLevel Quiet -WarningAction SilentlyContinue)) {
     throw 'Relay cannot reach the target. Check campus network and instance first.'
-}
-function Set-CampusKeyDescriptor([Security.AccessControl.FileSecurity]$acl) {
-    $sid=[Security.Principal.SecurityIdentifier]
-    $admins='S-1-5-32-544'
-    $system='S-1-5-18'
-    $operator=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-    if ($acl.GetOwner($sid).Value -notin @($admins,$system,$operator)) {throw 'Unexpected key owner. Review locally.'}
-    $acl.SetOwner([Security.Principal.SecurityIdentifier]::new($admins))
-    $acl.SetAccessRuleProtection($true,$false)
-    foreach ($ace in $acl.GetAccessRules($true,$false,$sid)) {
-        if ($ace.AccessControlType -eq 'Deny') {throw 'Unexpected explicit deny on host key.'}
-        $acl.RemoveAccessRuleSpecific($ace)
-    }
-    foreach ($id in $system,$admins) {
-        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new($id),'FullControl','Allow'))
-    }
-}
-function Protect-CampusHostKey([string]$Path) {
-    $file=Get-Item -LiteralPath $Path -Force
-    if ($file.PSIsContainer -or $file.Name -notmatch '^ssh_host_(ed25519|ecdsa|rsa)_key$' -or
-        ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $file.LinkType) {throw 'Unexpected host key file.'}
-    $sid=[Security.Principal.SecurityIdentifier]
-    $admins='S-1-5-32-544'
-    $system='S-1-5-18'
-    $acl=Get-Acl -LiteralPath $Path
-    Set-CampusKeyDescriptor $acl
-    Set-Acl -LiteralPath $Path -AclObject $acl
-    $fresh=Get-Acl -LiteralPath $Path
-    $rules=@($fresh.GetAccessRules($true,$true,$sid))
-    $allowed=@($rules | Where-Object {$_.AccessControlType -eq 'Allow' -and $_.FileSystemRights -eq 'FullControl'} | ForEach-Object {$_.IdentityReference.Value})
-    if (!$fresh.AreAccessRulesProtected -or $fresh.GetOwner($sid).Value -ne $admins -or
-        $rules.Count -ne 2 -or $allowed -notcontains $system -or $allowed -notcontains $admins) {throw 'Key permission verification failed.'}
-    Write-Host "Verified $($file.Name) permissions."
 }
 function Assert-CampusClean {
     if ((Test-Path -LiteralPath $dir) -and ((Get-Item -Force -LiteralPath $dir).Attributes -band [IO.FileAttributes]::ReparsePoint)) {throw 'Unexpected SSH directory link.'}
@@ -161,6 +97,9 @@ try {
         if ($LASTEXITCODE -ne 0) {throw 'Could not protect SSH files.'}
     }
     Write-CampusFile $pub @($key)
+    # The forwarding account only needs read access to its own public key.
+    & "$env:WINDIR\System32\icacls.exe" $pub /grant:r ("*"+$account.SID.Value+":R") | Out-Null
+    if ($LASTEXITCODE -ne 0) {throw 'Could not set public key read access.'}
     Write-CampusFile $cfg $config
     & "$ssh\ssh-keygen.exe" -A
     if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath ($hostkey+'.pub'))) {throw 'Host key generation failed.'}
@@ -173,17 +112,7 @@ try {
     if ($LASTEXITCODE -ne 0) {throw 'sshd configuration check failed.'}
     Set-Service sshd -StartupType Manual
     Start-Service sshd
-    $listener=$null
-    for ($attempt=0; $attempt -lt 15; $attempt++) {
-        $service=Get-CimInstance Win32_Service -Filter "Name='sshd'"
-        if ($service.State -eq 'Stopped') {throw "sshd stopped. Exit code $($service.ExitCode)"}
-        if ($service.State -eq 'Running') {
-            $listener=Get-NetTCPConnection -LocalPort 22 -State Listen -OwningProcess $service.ProcessId -ErrorAction SilentlyContinue
-            if ($listener) {break}
-        }
-        Start-Sleep -Seconds 1
-    }
-    if (!$listener) {throw 'No SSH listener owned by sshd.'}
+    Wait-CampusListener
     Enable-NetFirewallRule -Name $rule
     Set-Service sshd -StartupType Automatic
     Write-Host 'Ready. Compare this host fingerprint on your client before trusting it:'
