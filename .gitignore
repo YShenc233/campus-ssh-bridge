@@ -9,11 +9,13 @@
 !/Relay.Windows.ps1
 !/Set-RelayTargets.ps1
 !/Repair-Relay.ps1
+!/Get-BridgeStatus.ps1
 !/docs/
 !/docs/how-it-works.png
 !/docs/checklist.png
 !/docs/illustrations.md
 !/docs/assistant.html
+!/docs/CODEX.md
 !/tests/
 !/tests/Offline.ps1
 !/tests/Integration.ps1

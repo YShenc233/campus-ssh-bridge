@@ -6,13 +6,28 @@
 
 Windows 跳板机 · Tailscale · OpenSSH ProxyJump
 
-[首次配置](#setup)　·　[多主机与动态端口](#multi)　·　[热点验收](#test)　·　[修复 1067](#repair)　·　[请 AI 帮忙](#ai)　·　[停用](#stop)
+[Codex 一键接入](#codex)　·　[首次配置](#setup)　·　[多主机与动态端口](#multi)　·　[热点验收](#test)　·　[修复 1067](#repair)　·　[停用](#stop)
 
 ![从家里的笔记本通过校内电脑连接 AutoDL 的路径](docs/how-it-works.png)
 
 </div>
 
 > 给第一次用 SSH 的同学。两台电脑归你管理，学校和实验室允许远程访问指定服务器时，才使用这套方案。它适用于只在内网开放 SSH 的 AutoDL 私有实例和实验室服务器。已有官方校外入口时，优先使用官方入口。
+
+<a id="codex"></a>
+## 让 Codex 带你接入
+
+下载或克隆仓库并解压，在能看到 README.md 的文件夹打开 PowerShell。安装并登录 [Codex CLI](https://developers.openai.com/codex/cli/) 后，复制这一行。
+
+```powershell
+codex -s workspace-write -a on-request "请按 docs/CODEX.md 自动接入 Campus SSH Bridge，先检查当前电脑，从未完成的步骤继续，最后验证平台原始 SSH 命令。"
+```
+
+**使用 Codex 桌面版？** 直接把仓库文件夹作为项目打开，把上面双引号里的中文发给 Codex。也可使用[分场景的 AI 提示词](#ai)。
+
+Codex 会按[接入手册](docs/CODEX.md)运行[只读检查](Get-BridgeStatus.ps1)，区分新装、已有配置、更新目标和安装失败。提供平台给的 SSH 命令即可，不要附密码。已配好的电脑可以用同一条命令复查。
+
+命令只启动当前电脑上的 Codex。需要另一台电脑配合时，可在另一台的仓库目录运行同一条命令，或用下方离线助手。管理员授权、脚本确认、登录和首次指纹核验仍需本人参与。[CLI 参数说明](https://developers.openai.com/codex/cli/reference/) 中的 `workspace-write` 和 `on-request` 保留了访问工作区外文件和联网时的权限检查。
 
 ## 先选你的用法
 
